@@ -265,6 +265,9 @@ public final class LiveLedger implements Ledger {
     // What a prune on a committing thread runs once it found the version a reader keeps below another it keeps, before
     // it links the two, or null; for tests that run a maintenance there. Plain: set before the committing threads start
     private Runnable pruneHookForTests;
+    // What a prune on a committing thread runs after checking the reader table and before computing the tree floor, or
+    // null; for tests that open a snapshot and publish a checkpoint there. Plain: set before the committing threads start
+    private Runnable pruneFloorHookForTests;
     // What a commit that keeps puts in runs runs once it planned them and looked its keys up, before it takes the roles,
     // or null; for tests that change the store there. Plain: set before the committing threads start
     private Runnable planHookForTests;
@@ -432,6 +435,13 @@ public final class LiveLedger implements Ledger {
     /// threads that commit start.
     void hookPruneForTests(Runnable hook) {
         pruneHookForTests = hook;
+    }
+
+    /// Makes each prune on a committing thread run `hook` after checking the reader table and before computing the tree
+    /// floor, or nothing if `null`; for tests that open a snapshot and publish a checkpoint there, set before the
+    /// threads that commit start.
+    void hookPruneFloorForTests(Runnable hook) {
+        pruneFloorHookForTests = hook;
     }
 
     /// Makes each commit that keeps puts in runs run `hook` once it planned them and looked its keys up, before it takes
@@ -2828,7 +2838,12 @@ public final class LiveLedger implements Ledger {
     ///
     /// A read at `s` uses at least the newest tree published before `s`; reads that start later use the latest tree.
     private long floor(long oldestReader) {
-        var current = tree;
+        return floor(tree, oldestReader);
+    }
+
+    /// {@return the sequence of the checkpoint every reader's tree holds, relative to `current`, the latest tree read
+    /// before scanning the reader table}
+    private static long floor(TreeVersion current, long oldestReader) {
         if (current == null) {
             return 0;
         }
@@ -3225,19 +3240,25 @@ public final class LiveLedger implements Ledger {
         }
         long[] bounds;
         var bound = 0L;
-        long cutBound;
-        // Read before the reader table, as a scan reads it
+        long oldest;
+        // Read before the reader table: any reader not seen by the scan started after both, so it sees at least
+        // `current` and at least `trees`
+        var trees = tree;
         var current = latest();
         if (readers.idle()) {
             // The usual case, without the scan's arrays nor one of its own: every read is at the latest sequence or later
             bounds = null;
             bound = Reads.boundOf(current);
-            cutBound = Reads.boundOf(floor(Long.MAX_VALUE));
+            oldest = Long.MAX_VALUE;
         } else {
             var scan = readers.scanConcurrently();
             bounds = bounds(scan.active());
-            cutBound = Reads.boundOf(floor(scan.oldest()));
+            oldest = scan.oldest();
         }
+        if (pruneFloorHookForTests != null) {
+            pruneFloorHookForTests.run();
+        }
+        var cutBound = Reads.boundOf(floor(trees, oldest));
         var size = touched.size();
         for (var i = 0; i < size; i++) {
             pruneTouched(touched, i, bounds, bound, cutBound);
